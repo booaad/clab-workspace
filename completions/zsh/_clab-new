@@ -1,0 +1,7 @@
+#compdef clab-new
+# Filesystem/flags only; never deploy or contact Docker.
+_arguments -s \
+  '(- *)--help[Show usage]' \
+  '(- *)-h[Show usage]' \
+  '--directory[Parent directory for the new lab]:parent directory:_directories' \
+  '1:lab name (lowercase letters, digits and hyphens):'

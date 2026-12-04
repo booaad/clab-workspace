@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Containerlab metadata -> Herdr's official JSON CLI. No tmux compatibility assumed.
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+usage() {
+    cat <<'HELP'
+Usage: clab-workspace --list
+       clab-workspace LAB_NAME
+       clab-workspace --help
+
+Discover deployed Docker-backed Containerlab labs and create/reuse their Herdr
+workspace. At most four devices per tab. No node is deployed, started, stopped,
+restarted or configured. Run inside Herdr, or from an interactive SSH shell.
+Outside Herdr a dedicated persistent session named network-labs is used.
+Dependencies: Bash, Docker access, jq, flock, Herdr (install separately).
+Console helper: ~/.local/libexec/clab-console. SSH uses your existing SSH config.
+Guide: ~/.local/share/clab-workspace/docs/operations.md
+HELP
+}
+die() { printf 'clab-workspace: %s\n' "$*" >&2; exit 1; }
+[[ $# == 1 ]] || { usage >&2; exit 2; }
+case "$1" in --help|-h) usage; exit 0 ;; esac
+for dep in docker jq flock herdr; do command -v "$dep" >/dev/null || die "Missing dependency: $dep"; done
+# Accept literal names only; never evaluate lab or node metadata as shell code.
+[[ $1 == --list || $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die 'Invalid lab name or option. See --help.'
+ids=$(docker ps -aq --filter label=containerlab) || die 'Cannot query Docker. Check docker info and group membership.'
+if [[ -n $ids ]]; then
+    mapfile -t container_ids <<< "$ids"
+    inventory=$(docker inspect "${container_ids[@]}" | jq -ce '
+      [ .[] | select(.Config.Labels.containerlab != null) |
+        . as $c | .Config.Labels as $l |
+        {lab:$l.containerlab, node:($l["clab-node-name"] // ($c.Name|ltrimstr("/"))),
+         container:($c.Name|ltrimstr("/")), id:$c.Id,
+         kind:($l["clab-node-kind"] // "unknown"), image:$c.Config.Image,
+         topology:($l["clab-topo-file"] // ""), state:$c.State.Status,
+         ip:([ $c.NetworkSettings.Networks | to_entries[] |
+                select(.key == $c.HostConfig.NetworkMode) | .value.IPAddress | select(length>0) ][0]
+             // [ $c.NetworkSettings.Networks[] | .IPAddress | select(length>0) ][0] // "")}
+      ] | sort_by(.lab,.node)') || die 'Docker metadata discovery failed.'
+else
+    inventory='[]'
+fi
+if [[ $1 == --list ]]; then
+    printf 'LAB\tNODE\tKIND\tSTATE\tMANAGEMENT_IP\tCONTAINER\n'
+    jq -r '.[] | [.lab,.node,.kind,.state,.ip,.container] | @tsv' <<< "$inventory"
+    [[ $inventory != '[]' ]] || printf '(No deployed Docker-backed Containerlab nodes found.)\n'
+    exit 0
+fi
+lab=$1
+nodes=$(jq -ce --arg lab "$lab" '[.[] | select(.lab==$lab)] | select(length>0)' <<< "$inventory") || die "Lab '$lab' not found. Run --list."
+topology=$(jq -r '.[0].topology' <<< "$nodes")
+[[ -n $topology && $topology == /* && -f $topology ]] || die 'Topology file is missing or not an absolute path; no workspace created.'
+cwd=${topology%/*}
+helper=$HOME/.local/libexec/clab-console
+[[ -x $helper ]] || die "Console helper missing: $helper"
+# Avoid command-line injection through Docker labels, including terminal escapes.
+jq -e 'all(.[]; (.node|test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")) and (.id|test("^[a-f0-9]{64}$")))' <<< "$nodes" >/dev/null || die 'Unsafe node metadata.'
+mkdir -p "$HOME/.cache" "$HOME/.config/herdr/clab-workspaces"
+exec 9>"$HOME/.cache/clab-workspace.lock"
+flock -w 30 9 || die 'Another workspace operation is running. Retry shortly.'
+hargs=()
+if [[ ${HERDR_ENV:-} != 1 ]]; then
+    hargs=(--session network-labs)
+    if ! herdr "${hargs[@]}" workspace list >/dev/null 2>&1; then
+        # `status server` exits 0 even when absent; use a real API call above.
+        server_status=$(herdr "${hargs[@]}" status server 2>&1 || true)
+        [[ $server_status == *'status: not running'* ]] || die 'Existing Herdr server API is unavailable. Inspect herdr --session network-labs status; no restart attempted.'
+        # Official headless-server entrypoint; only our dedicated session.
+        nohup herdr "${hargs[@]}" server </dev/null >>"$HOME/.config/herdr/network-labs-launch.log" 2>&1 9>&- &
+        ready=false
+        for ((try=0;try<50;try++)); do
+            if herdr "${hargs[@]}" workspace list >/dev/null 2>&1; then ready=true; break; fi
+            sleep 0.1
+        done
+        [[ $ready == true ]] || die 'Herdr server unavailable. See ~/.config/herdr/network-labs-launch.log.'
+    fi
+fi
+h() { herdr "${hargs[@]}" "$@"; }
+# Store the socket identity, not assumed workspace IDs, for diagnostic records.
+session_key=${HERDR_SESSION:-network-labs}
+session_key=${session_key//[^a-zA-Z0-9_.-]/_}
+record=$HOME/.config/herdr/clab-workspaces/${session_key}--${lab}.json
+workspaces=$(h workspace list)
+count=$(jq --arg lab "$lab" '[.result.workspaces[] | select(.label==$lab)] | length' <<< "$workspaces")
+if ((count>1)); then die "More than one workspace is already named '$lab'; rename duplicates manually."; fi
+attach_or_finish() {
+    flock -u 9
+    exec 9>&-
+    if [[ ${HERDR_ENV:-} != 1 && -t 0 && -t 1 ]]; then
+        exec herdr --session network-labs
+    fi
+}
+if ((count==1)); then
+    wid=$(jq -r --arg lab "$lab" '.result.workspaces[] | select(.label==$lab) | .workspace_id' <<< "$workspaces")
+    h workspace focus "$wid" >/dev/null
+    printf 'Reusing workspace %s (%s); existing terminals are untouched.\n' "$lab" "$wid"
+    printf 'To add/remove consoles or recover a partial build, see ~/.local/share/clab-workspace/docs/operations.md.\n'
+    attach_or_finish
+    exit 0
+fi
+created=$(h workspace create --label "$lab" --cwd "$cwd" --no-focus)
+wid=$(jq -er '.result.workspace.workspace_id' <<< "$created")
+first_tab=$(jq -er '.result.tab.tab_id' <<< "$created")
+first_root=$(jq -er '.result.root_pane.pane_id' <<< "$created")
+phase=building
+save_record() {
+    local tmp
+    tmp=$(mktemp "${record}.XXXXXX")
+    jq -n --arg workspace "$wid" --arg lab "$lab" --arg phase "$phase" --arg topology "$topology" --argjson nodes "$nodes" \
+        '{lab:$lab,workspace_id:$workspace,phase:$phase,topology:$topology,nodes:$nodes}' > "$tmp"
+    mv "$tmp" "$record"
+}
+save_record
+trap 'printf "clab-workspace: build interrupted. Workspace %s retained; no nodes changed. See %s and README.\n" "$wid" "$record" >&2' ERR
+new_tab() {
+    local name=$1 result
+    if [[ -n $first_tab ]]; then
+        tid=$first_tab root=$first_root
+        first_tab=''
+        h tab rename "$tid" "$name" >/dev/null
+    else
+        result=$(h tab create --workspace "$wid" --cwd "$cwd" --label "$name" --no-focus)
+        tid=$(jq -er '.result.tab.tab_id' <<< "$result")
+        root=$(jq -er '.result.root_pane.pane_id' <<< "$result")
+    fi
+}
+split() {
+    local result
+    result=$(h pane split "$1" --direction "$2" --ratio 0.5 --cwd "$cwd" --no-focus)
+    jq -er '.result.pane.pane_id' <<< "$result"
+}
+# Four nodes: split down across full width, then split each row right -> 2x2.
+# Three nodes: balanced full-width top with two half-width bottom consoles.
+grid() {
+    panes=("$root")
+    case $1 in
+        1) ;;
+        2) panes+=("$(split "$root" right)") ;;
+        3) bottom=$(split "$root" down); panes+=("$bottom" "$(split "$bottom" right)") ;;
+        4) bottom=$(split "$root" down); right=$(split "$root" right); bottom_right=$(split "$bottom" right); panes+=("$right" "$bottom" "$bottom_right") ;;
+        *) die 'Internal grid size error.' ;;
+    esac
+}
+open_console() {
+    local pane=$1 node=$2 name id kind image ip command
+    name=$(jq -r '.node' <<< "$node")
+    id=$(jq -r '.id' <<< "$node")
+    kind=$(jq -r '.kind' <<< "$node")
+    image=$(jq -r '.image' <<< "$node")
+    ip=$(jq -r '.ip' <<< "$node")
+    h pane rename "$pane" "$name" >/dev/null
+    # shlex-compatible single quotes for zsh/bash shells; metadata is never eval'd.
+    # Bash printf %q also generates syntax supported by the user's existing zsh.
+    printf -v command '%q %q %q %q %q' "$helper" "$id" "$kind" "$image" "$ip"
+    h pane run "$pane" "$command" >/dev/null
+}
+# Kind and image only: do not infer endpoint roles from names (rx1/src are IOS).
+routers=$(jq -c '[.[] | select((.kind != "linux" and .kind != "host" and (.kind|test("^(keysight_|ostinato$|trex$)")|not)) or (.kind=="linux" and (.image|test("frr|quagga";"i"))))]' <<< "$nodes")
+endpoints=$(jq -c --argjson routers "$routers" '[.[] | .id as $id | select(all($routers[]; .id != $id))]' <<< "$nodes")
+for group in routers endpoints; do
+    if [[ $group == routers ]]; then group_nodes=$routers; title='Routers / Switches'; else group_nodes=$endpoints; title=Endpoints; fi
+    n=$(jq length <<< "$group_nodes")
+    if ((n==0)); then
+        new_tab "$title"
+        h pane rename "$root" "No ${group} deployed" >/dev/null
+        continue
+    fi
+    for ((offset=0,part=1; offset<n; offset+=4,part++)); do
+        label=$title
+        ((part==1)) || label="$title $part"
+        new_tab "$label"
+        size=$((n-offset)); ((size<=4)) || size=4
+        grid "$size"
+        for ((i=0;i<size;i++)); do
+            node=$(jq -c --argjson i "$((offset+i))" '.[$i]' <<< "$group_nodes")
+            open_console "${panes[i]}" "$node"
+        done
+    done
+done
+new_tab Management
+h pane rename "$root" 'Topology directory' >/dev/null
+second=$(split "$root" right)
+h pane rename "$second" 'Containerlab / Docker' >/dev/null
+new_tab Troubleshooting
+h pane rename "$root" 'Troubleshooting 1' >/dev/null
+second=$(split "$root" right)
+h pane rename "$second" 'Troubleshooting 2' >/dev/null
+phase=complete
+save_record
+trap - ERR
+h workspace focus "$wid" >/dev/null
+printf 'Created workspace %s (%s), %s device consoles. No captures started.\n' "$lab" "$wid" "$(jq length <<< "$nodes")"
+printf 'Console readiness is independent of container running state. Failures leave the shell available.\n'
+attach_or_finish

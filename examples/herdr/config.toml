@@ -1,0 +1,55 @@
+# Verified against Herdr 0.9.5 --default-config and current official config reference.
+onboarding = false
+
+# Shell selection is inherited from Herdr; this example does not require Zsh.
+[terminal]
+shell_mode = "auto"
+new_cwd = "follow"
+
+[server]
+# Used only with no attached client; attached clients use their terminal size.
+headless_cols = 180
+headless_rows = 54
+
+[ui]
+mouse_capture = true
+copy_on_select = true
+pane_scrollbars = true
+confirm_close = true
+prompt_new_tab_name = true
+prompt_new_workspace_name = true
+window_title = "{hostname}: {workspace} / {tab} / {pane}"
+
+[ui.sound]
+enabled = false
+
+[keys]
+prefix = "ctrl+b"
+help = "prefix+?"
+detach = "prefix+q"
+workspace_picker = "prefix+w"
+new_workspace = "prefix+shift+n"
+rename_workspace = "prefix+shift+w"
+new_tab = "prefix+c"
+rename_tab = "prefix+shift+t"
+previous_tab = "prefix+p"
+next_tab = "prefix+n"
+switch_tab = "prefix+1..9"
+close_tab = "prefix+shift+x"
+rename_pane = "prefix+shift+p"
+edit_scrollback = "prefix+e"
+focus_pane_left = "prefix+h"
+focus_pane_down = "prefix+j"
+focus_pane_up = "prefix+k"
+focus_pane_right = "prefix+l"
+cycle_pane_next = "prefix+tab"
+cycle_pane_previous = "prefix+shift+tab"
+split_vertical = "prefix+v"
+split_horizontal = "prefix+minus"
+close_pane = "prefix+x"
+zoom = "prefix+z"
+resize_mode = "prefix+r"
+
+[advanced]
+# Bytes, NOT lines. A maximum of 50 MB retained per terminal, allocated as used.
+scrollback_limit_bytes = 50000000

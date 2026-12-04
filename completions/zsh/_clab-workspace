@@ -1,0 +1,23 @@
+#compdef clab-workspace
+# Completion only: Docker metadata reads, never console/workspace creation.
+local context state state_descr line
+local -A opt_args
+_arguments -s \
+  '(- *)--list[List deployed Containerlab labs and nodes]' \
+  '(- *)--help[Show usage]' \
+  '(- *)-h[Show usage]' \
+  '(--list --help -h)1:deployed Containerlab lab:->lab' && return 0
+
+if [[ $state == lab ]]; then
+  local -a labs
+  local lab expl
+  while IFS= read -r lab; do
+    [[ $lab == [a-zA-Z0-9]* && $lab != *[^a-zA-Z0-9_.-]* ]] && labs+=("$lab")
+  done < <(command docker ps -a --filter label=containerlab --format '{{.Label "containerlab"}}' 2>/dev/null)
+  if (( ${#labs} )); then
+    labs=("${(@ou)labs}")
+    _wanted labs expl 'deployed Containerlab lab' compadd -a labs
+  else
+    _message 'no deployed Containerlab labs found'
+  fi
+fi

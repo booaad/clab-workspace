@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Copy the bundled starter; never deploy or contact Docker.
+set -euo pipefail
+export LC_ALL=C
+usage() { printf 'Usage: clab-new [--directory PARENT_DIR] NAME\nCreate PARENT_DIR/NAME (default: ./labs/NAME). No deployment is performed.\n'; }
+die() { printf 'clab-new: %s\n' "$*" >&2; exit 2; }
+parent=labs
+name=
+while (($#)); do
+    case $1 in
+        --help|-h) usage; exit 0 ;;
+        --directory) [[ $# -ge 2 && -n $2 ]] || die '--directory requires a path'; parent=$2; shift 2 ;;
+        -*) die "Unknown option: $1" ;;
+        *) [[ -z $name ]] || die 'Expected exactly one NAME'; name=$1; shift ;;
+    esac
+done
+[[ $name =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die 'NAME must match ^[a-z][a-z0-9-]{0,31}$'
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ $root == "$(cd -- "$HOME" && pwd)/.local" ]]; then
+    template=$root/share/clab-workspace/templates/linux
+else
+    template=$root/templates/linux
+fi
+[[ -d $template && -f $template/README.md ]] || die 'Bundled Linux template is missing'
+shopt -s nullglob
+files=("$template/"*.clab.yml)
+[[ ${#files[@]} == 1 ]] || die 'Expected exactly one bundled topology'
+[[ ! -e $parent/$name && ! -L $parent/$name ]] || die 'Destination already exists'
+mkdir -p -- "$parent"
+mkdir -- "$parent/$name"
+# Both inputs are text; NAME is restricted to literal sed-safe characters.
+sed "s/__LAB_NAME__/$name/g" "${files[0]}" > "$parent/$name/$name.clab.yml"
+sed "s/__LAB_NAME__/$name/g" "$template/README.md" > "$parent/$name/README.md"
+printf 'Created %s\n' "$parent/$name"

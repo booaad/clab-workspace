@@ -1,0 +1,26 @@
+# Containerlab-generated runtime, not authored topology/configuration
+**/clab-*/
+**/.clab.yml.bak
+**/topology-data.json
+**/ansible-inventory.yml
+**/nornir-inventory.yml
+# Local secrets, captured traffic, images and terminal state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.qcow2
+*.vmdk
+*.bin
+*.tar
+*.tar.gz
+*.pcap
+*.pcapng
+*.log
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

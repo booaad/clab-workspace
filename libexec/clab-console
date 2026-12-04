@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Open a console only; never change node lifecycle or network configuration.
+set -u
+if (($# != 4)); then
+    printf 'Usage: clab-console CONTAINER_ID KIND IMAGE MANAGEMENT_IP\n' >&2
+    exit 2
+fi
+id=$1 kind=$2 image=$3 ip=$4
+if [[ ! $id =~ ^[a-f0-9]{64}$ ]]; then
+    printf 'Invalid container ID. Refresh with clab-workspace --list.\n' >&2
+    exit 2
+fi
+state=$(docker inspect --format '{{.State.Running}}' "$id" 2>/dev/null) || {
+    printf 'Node no longer exists. No lifecycle action taken.\n' >&2; exit 1;
+}
+if [[ $state != true ]]; then
+    printf 'Node is not running. It will NOT be started automatically.\n' >&2
+    exit 1
+fi
+printf '\nOpening %s console (%s). No configuration commands are sent.\n' "$kind" "${id:0:12}"
+case "$kind" in
+    cisco_iol)
+        printf 'Press Enter for the IOS prompt. Detach: Ctrl-P then Ctrl-Q.\n'
+        docker attach --sig-proxy=false --detach-keys 'ctrl-p,ctrl-q' "$id"
+        ;;
+    arista_ceos|ceos) docker exec -it "$id" Cli ;;
+    nokia_srlinux|srl) docker exec -it "$id" sr_cli ;;
+    linux)
+        case "$image" in
+            *frr*|*quagga*) docker exec -it "$id" vtysh ;;
+            *) docker exec -it "$id" sh -c 'if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh; fi' ;;
+        esac
+        ;;
+    host|keysight_ixia-c-one|keysight_ixia-c|ostinato|trex)
+        docker exec -it "$id" sh
+        ;;
+    *)
+        if [[ -z $ip || $ip == null ]]; then
+            printf 'No management IP for this node. Use its documented console manually.\n' >&2
+            exit 1
+        fi
+        # Keep the container name as the SSH config lookup identity.
+        # Hostname only selects the discovered address; User, keys, agent, proxy,
+        # host-key policy and other authentication settings remain user-controlled.
+        host=$(docker inspect --format '{{index .Config.Labels "clab-node-longname"}}' "$id") || exit 1
+        [[ -n $host && $host != '<no value>' ]] || {
+            printf 'No Containerlab SSH alias found.\n' >&2; exit 1;
+        }
+        [[ $host =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || {
+            printf 'Unsafe Containerlab SSH alias; refusing connection.\n' >&2; exit 1;
+        }
+        printf 'SSH alias: %s (%s). Authentication/host-key prompts are interactive.\n' "$host" "$ip"
+        ssh -o "Hostname=$ip" -o ConnectTimeout=8 -o ConnectionAttempts=1 "$host"
+        ;;
+esac
+rc=$?
+if ((rc != 0)); then
+    printf '\nConsole exited with status %s. Node was not restarted or modified.\n' "$rc" >&2
+    printf 'Check docker inspect, management reachability and SSH config; retry manually.\n' >&2
+fi
+exit "$rc"
